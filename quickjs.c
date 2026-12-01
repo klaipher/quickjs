@@ -1330,7 +1330,6 @@ static JSAtom __JS_NewAtomInit(JSRuntime *rt, const char *str, int len,
                                int atom_type);
 static void JS_FreeAtomStruct(JSRuntime *rt, JSAtomStruct *p);
 static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b);
-static void js_set_uncatchable_pending(JSRuntime *rt);
 static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
                                   JSValueConst this_obj,
                                   int argc, JSValueConst *argv, int flags);
@@ -2239,9 +2238,9 @@ static void js_arena_free_all(JSRuntime *rt)
 #endif
 }
 
-/* Telegram fork change 9 (VENDOR.md): makes every context's next poll call the interrupt handler, at once
-   rather than up to JS_INTERRUPT_COUNTER_INIT polls later, so a stop latched outside a poll (at the memory limit) lands at the
-   next poll site. */
+/* Telegram fork changes 9 and 10 (VENDOR.md): makes every context's next poll call the interrupt handler, at once
+   rather than up to JS_INTERRUPT_COUNTER_INIT polls later, so a stop latched outside a poll (at the memory limit, or by
+   the host) lands at the next poll site. */
 static void js_request_poll(JSRuntime *rt)
 {
     struct list_head *el;
@@ -3287,13 +3286,12 @@ void JS_SetMemoryLimitFunc(JSRuntime *rt, JSMemoryLimitFunc *func, void *opaque)
     rt->memory_limit_opaque = opaque;
 }
 
-/* Telegram fork change 10 (VENDOR.md): the host's stop. It is the runtime's uncatchable state (uncatchable_pending: no
-   catch, finally, reaction, executor or disposer takes an exception, every context's next poll throws "interrupted"
-   at once) held for good: js_clear_uncatchable_pending does nothing once stopped is set. Allocates nothing. */
+/* Telegram fork change 10 (VENDOR.md): the next poll of every context asks the handler, whether or not the stop was
+   set from one. */
 void JS_SetStopped(JSRuntime *rt)
 {
     rt->stopped = true;
-    js_set_uncatchable_pending(rt);
+    js_request_poll(rt);
 }
 
 JSValue JS_GetClassProto(JSContext *ctx, JSClassID class_id)
@@ -8531,10 +8529,13 @@ static void js_clear_uncatchable_pending(JSRuntime *rt)
 {
     struct list_head *el;
 
-    /* Telegram fork change 10: a stopped runtime never gets over it */
-    if (rt->stopped || !rt->uncatchable_pending)
+    if (!rt->uncatchable_pending)
         return;
     rt->uncatchable_pending = false;
+    /* Telegram fork change 10 (VENDOR.md): on a stopped runtime every poll
+       keeps asking the handler at once, whatever the embedder took */
+    if (rt->stopped)
+        return;
     list_for_each(el, &rt->context_list) {
         JSContext *c = list_entry(el, JSContext, link);
         c->interrupt_counter = JS_INTERRUPT_COUNTER_INIT;
@@ -8546,7 +8547,10 @@ static void js_clear_uncatchable_pending(JSRuntime *rt)
    SuppressedError or a fallback value, and must not run more JS code. */
 static inline bool js_uncatchable_pending(JSContext *ctx)
 {
-    return ctx->rt->uncatchable_pending;
+    /* Telegram fork change 10 (VENDOR.md): once the host has stopped the
+       runtime (JS_SetStopped) any exception is uncatchable, whatever was
+       thrown and whoever took it */
+    return ctx->rt->uncatchable_pending || ctx->rt->stopped;
 }
 
 /* WARNING: obj is freed */
